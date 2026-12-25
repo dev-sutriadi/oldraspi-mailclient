@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ruztpi Mail
+GenericName=Mail Client
+GenericName[id]=Klien Email
+Comment=Read and write email (IMAP and SMTP)
+Comment[id]=Baca dan tulis email (IMAP dan SMTP)
+Exec=rmail
+Icon=ruztpi-mail
+Terminal=false
+Categories=Network;Email;

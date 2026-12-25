@@ -1,0 +1,26 @@
+[package]
+name = "rmail"
+version = "0.1.0"
+edition = "2021"
+description = "Klien email ringan untuk Raspberry Pi 1 (X11, render CPU): IMAP dan SMTP"
+license = "MIT"
+publish = false
+
+[dependencies]
+libc = "0.2"
+mail-builder = { version = "2", default-features = false }
+mail-parser = { version = "1", default-features = false, features = ["full_encoding"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ruztpi-dialog = { git = "https://github.com/dev-sutriadi/oldraspi-common", tag = "v0.10.0" }
+ruztpi-field = { git = "https://github.com/dev-sutriadi/oldraspi-common", tag = "v0.10.0" }
+ruztpi-icons = { git = "https://github.com/dev-sutriadi/oldraspi-common", tag = "v0.10.0" }
+ruztpi-ui = { git = "https://github.com/dev-sutriadi/oldraspi-common", tag = "v0.10.0" }
+webpki-roots = "1"
+x11rb = { version = "0.13", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
