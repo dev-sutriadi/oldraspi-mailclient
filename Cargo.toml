@@ -14,6 +14,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url = "2.5"
 ruztpi-dialog = { git = "https://github.com/dev-sutriadi/oldraspi-common", tag = "v0.10.0" }
+ruztpi-html = { git = "https://github.com/dev-sutriadi/oldraspi-browser-mini", rev = "91d88d0b4c14f58eb551be418253355f350fed2e" }
 ruztpi-field = { git = "https://github.com/dev-sutriadi/oldraspi-common", tag = "v0.10.0" }
 ruztpi-icons = { git = "https://github.com/dev-sutriadi/oldraspi-common", tag = "v0.10.0" }
 ruztpi-ui = { git = "https://github.com/dev-sutriadi/oldraspi-common", tag = "v0.10.0" }
