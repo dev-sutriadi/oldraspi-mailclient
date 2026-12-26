@@ -3,6 +3,8 @@
 use crate::account::{security, Account};
 use crate::imap::{Folder, Imap, Role, Summary};
 use crate::mail::{self, Letter};
+use crate::{remote, web};
+use ruztpi_html::View;
 use crate::smtp;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
@@ -29,7 +31,7 @@ pub enum Job {
     Open(String),
     /// Messages older than the `shown` newest ones.
     Older { folder: String, shown: u32 },
-    Fetch { folder: String, uid: u32, size: u32 },
+    Fetch { folder: String, uid: u32, size: u32, width: i32 },
     Unread { folder: String, uid: u32 },
     Delete { folder: String, uid: u32, trash: Option<String> },
     Send(Box<Draft>),
@@ -50,7 +52,9 @@ pub enum Event {
     Connected(Vec<Folder>),
     Listed { folder: String, total: u32, rows: Vec<Row> },
     Older { folder: String, total: u32, rows: Vec<Row> },
-    Opened { folder: String, uid: u32, letter: Box<Letter> },
+    Opened { folder: String, uid: u32, letter: Box<Letter>, page: Option<Box<View>> },
+    /// Picture number `index` of the open message, asked for as batch `batch`.
+    Picture { batch: u32, index: usize, data: Option<Vec<u8>> },
     Unread { folder: String, uid: u32 },
     Deleted { folder: String, uid: u32 },
     /// The message left; the text says what else did not work.
@@ -107,7 +111,7 @@ impl Session {
                 let first = last.saturating_sub(PAGE - 1).max(1);
                 Event::Older { folder: folder.clone(), total, rows: rows(imap.list(first, last)?) }
             }
-            Job::Fetch { folder, uid, size } => {
+            Job::Fetch { folder, uid, size, width } => {
                 if *size > MAX_MESSAGE {
                     return Err(io::Error::other(format!("pesan {} MB, terlalu besar / too large", size >> 20)));
                 }
@@ -116,7 +120,9 @@ impl Session {
                 let raw = imap.fetch(*uid)?;
                 // A read-only folder is no reason to hide the message.
                 let _ = imap.flag(*uid, "\\Seen", true);
-                Event::Opened { folder: folder.clone(), uid: *uid, letter: Box::new(mail::read(&raw)) }
+                let letter = Box::new(mail::read(&raw));
+                let page = web::prepare(&letter, *width);
+                Event::Opened { folder: folder.clone(), uid: *uid, letter, page }
             }
             Job::Unread { folder, uid } => {
                 let imap = self.imap()?;
@@ -193,6 +199,20 @@ pub fn run(jobs: Receiver<Job>, events: Sender<Event>, mut wake: UnixStream) {
     if let Some(mut imap) = session.imap.take() {
         imap.logout();
     }
+}
+
+/// Fetches the pictures of a message, one after the other, apart from the mail connection.
+pub fn pictures(batch: u32, list: Vec<(usize, String)>, events: Sender<Event>, mut wake: UnixStream) {
+    std::thread::spawn(move || {
+        let mut total = 0;
+        for (index, address) in list {
+            let data = (total < web::MAX_DOWNLOAD).then(|| remote::picture(&address).ok()).flatten();
+            total += data.as_ref().map_or(0, Vec::len);
+            if events.send(Event::Picture { batch, index, data }).is_err() || wake.write(&[0]).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// The folder a role stands for, if the server has one.

@@ -7,7 +7,9 @@ mod icons;
 mod imap;
 mod mail;
 mod net;
+mod remote;
 mod smtp;
+mod web;
 mod worker;
 mod x;
 

@@ -6,10 +6,13 @@ use crate::editor::{Editor, ROW as TEXT_ROW};
 use crate::icons;
 use crate::imap::{Folder, Role};
 use crate::mail::{self, Attachment, Letter};
+use crate::remote;
+use crate::web::{self, Web};
 use crate::worker::{self, folder_of, Draft, Event as Reply, Job, Row};
 use crate::x::{Res, X};
 use ruztpi_dialog::{Answer, FileDialog, MessageBox, Outcome};
 use ruztpi_field::{Edit, TextField};
+use ruztpi_html::{Fb, Fonts as PageFonts};
 use ruztpi_ui::draw::{button, Canvas, Fonts, Rect, DARK, FACE, HILITE, LIGHT, SHADOW};
 use ruztpi_ui::{tr, Chrome, Hit, Item, Layout, Menu, Part, ScrollBar, State, BAR};
 use std::io::Read;
@@ -26,6 +29,10 @@ const TITLE: &str = "Ruztpi Mail";
 const FOLDERS_W: i32 = 150;
 const ROW: i32 = 17;
 const HEAD: i32 = 18;
+/// The line that offers to load the pictures.
+const PICTURES_H: i32 = 24;
+/// Pixels that one step of the wheel or of an arrow moves a page.
+const PAGE_STEP: i32 = 48;
 const REFRESH: Duration = Duration::from_secs(300);
 /// Files attached to one message, together.
 const MAX_ATTACHED: usize = 15 << 20;
@@ -43,6 +50,8 @@ pub enum Command {
     Delete,
     Unread,
     Older,
+    Plain,
+    Pictures,
     Send,
     Attach,
     Discard,
@@ -73,6 +82,9 @@ const MESSAGE: &[Item<C>] = &[
 const VIEW: &[Item<C>] = &[
     Some((C::Get, "&Ambil surat", "&Get mail", "F5")),
     Some((C::Older, "Pesan &lebih lama", "&Older messages", "")),
+    None,
+    Some((C::Plain, "Teks &biasa", "Plain &text", "Ctrl+T")),
+    Some((C::Pictures, "Tampilkan &gambar", "Show &pictures", "Ctrl+G")),
 ];
 const HELP: &[Item<C>] = &[Some((C::About, "&Tentang", "&About", ""))];
 const MENUS: &[Menu<C>] = &[
@@ -121,6 +133,8 @@ fn hint(c: C) -> &'static str {
         C::Delete => tr("Hapus pesan", "Delete the message"),
         C::Unread => tr("Tandai belum dibaca", "Mark as unread"),
         C::Older => tr("Tampilkan pesan yang lebih lama", "List older messages"),
+        C::Plain => tr("Baca tanpa tampilan HTML", "Read without the HTML layout"),
+        C::Pictures => tr("Muat gambar dari internet", "Load the pictures from the internet"),
         C::Send => tr("Kirim pesan", "Send the message"),
         C::Attach => tr("Lampirkan berkas", "Attach a file"),
         C::Discard => tr("Buang tulisan ini", "Discard this draft"),
@@ -143,6 +157,7 @@ enum Then {
     Delete,
     Discard,
     Quit,
+    Browse(String),
 }
 
 enum Purpose {
@@ -288,6 +303,16 @@ pub struct App {
     /// The open message and its uid.
     letter: Option<(u32, Box<Letter>)>,
     body: Editor,
+    /// The HTML layout of the open message, if it has HTML.
+    web: Option<Web>,
+    page_fonts: Option<PageFonts>,
+    /// Read HTML messages as plain text.
+    plain: bool,
+    /// The address of the link under the pointer.
+    hover: Option<String>,
+    /// For the threads that fetch pictures, and the number of the latest request.
+    pictures: (Sender<Reply>, UnixStream),
+    batch: u32,
     /// Fetch the selected message at this moment: the arrow keys do not wait for each one.
     fetch_at: Option<Instant>,
     refresh_at: Instant,
@@ -309,6 +334,7 @@ impl App {
         let (reply_tx, replies) = channel();
         let (wake, wake_tx) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
+        let pictures = (reply_tx.clone(), wake_tx.try_clone()?);
         std::thread::spawn(move || worker::run(job_rx, reply_tx, wake_tx));
         let account = Account::load();
         let remember = account.email.is_empty() || !account.password.is_empty();
@@ -343,6 +369,12 @@ impl App {
             list_top: 0,
             letter: None,
             body: Editor::new(String::new(), true),
+            web: None,
+            page_fonts: PageFonts::new().ok(),
+            plain: false,
+            hover: None,
+            pictures,
+            batch: 0,
             fetch_at: None,
             refresh_at: Instant::now() + REFRESH,
             quiet: false,
@@ -478,6 +510,7 @@ impl App {
             Event::ClientMessage(e) if e.data.as_data32()[0] == self.x.a.WM_DELETE_WINDOW => self.command(C::Quit),
             Event::LeaveNotify(_) => {
                 self.chrome.leave();
+                self.hover = None;
                 self.dirty = true;
             }
             Event::ButtonPress(e) => {
@@ -537,6 +570,9 @@ impl App {
     }
 
     fn receive(&mut self, reply: Reply) {
+        if let Reply::Picture { batch, index, data } = reply {
+            return self.picture(batch, index, data);
+        }
         self.pending = self.pending.saturating_sub(1);
         self.dirty = true;
         match reply {
@@ -576,7 +612,8 @@ impl App {
                     }
                 }
             }
-            Reply::Opened { folder, uid, letter } => {
+            Reply::Picture { .. } => {}
+            Reply::Opened { folder, uid, letter, page } => {
                 let wanted = self.selected.and_then(|i| self.rows.get(i)).map(|r| r.uid) == Some(uid);
                 if !self.here(&folder) || !wanted {
                     return;
@@ -586,6 +623,7 @@ impl App {
                 }
                 self.body = Editor::new(letter.text.clone(), true);
                 self.letter = Some((uid, letter));
+                self.show_page(page.map(Web::new));
             }
             Reply::Unread { folder, uid } => {
                 if self.here(&folder) {
@@ -648,6 +686,7 @@ impl App {
         self.selected = None;
         self.list_top = 0;
         self.letter = None;
+        self.show_page(None);
         self.fetch_at = None;
     }
 
@@ -693,7 +732,8 @@ impl App {
         }
         let (uid, size) = (row.uid, row.size);
         if let Some(folder) = self.current().map(|f| f.raw.clone()) {
-            self.send(Job::Fetch { folder, uid, size });
+            let width = self.text_inner().w;
+            self.send(Job::Fetch { folder, uid, size, width });
         }
     }
 
@@ -878,6 +918,11 @@ impl App {
                     self.send(Job::Older { folder, shown });
                 }
             }
+            C::Plain => {
+                self.plain = !self.plain;
+                self.hover = None;
+            }
+            C::Pictures => self.load_pictures(),
             C::Send => self.send_message(),
             C::Attach => {
                 let d = FileDialog::open(home());
@@ -913,6 +958,11 @@ impl App {
             Then::Delete => self.delete(),
             Then::Discard => self.discard(),
             Then::Quit => self.quit = true,
+            Then::Browse(address) => {
+                if let Err(e) = remote::browse(&address) {
+                    self.error(&e.to_string());
+                }
+            }
             Then::Nothing => {}
         }
     }
@@ -992,18 +1042,21 @@ impl App {
             C::Reply | C::ReplyAll | C::Forward => open,
             C::Delete | C::Unread => selected,
             C::Older => main && (self.rows.len() as u32) < self.total,
+            C::Plain => open && self.web.is_some(),
+            C::Pictures => self.html_shown() && self.web.as_ref().is_some_and(|w| !w.remote.is_empty()),
             C::Send | C::Attach | C::Discard => compose,
         }
     }
 
     fn state(&self) -> Enabled {
-        Enabled(ALL.iter().filter(|&&c| self.enabled(c)).fold(0, |m, &c| m | 1 << c as u32))
+        let enabled = ALL.iter().filter(|&&c| self.enabled(c)).fold(0, |m, &c| m | 1 << c as u32);
+        Enabled(enabled, self.plain)
     }
 
     // ----- where things are -----
 
     fn work(&self) -> Rect {
-        Chrome::workspace(self.canvas.w, self.canvas.h, &Enabled(0))
+        Chrome::workspace(self.canvas.w, self.canvas.h, &Enabled(0, false))
     }
 
     fn folders_rect(&self) -> Rect {
@@ -1031,7 +1084,8 @@ impl App {
     fn header_rect(&self) -> Rect {
         let l = self.list_rect();
         let lines = if self.letter.as_ref().is_some_and(|l| !l.1.attachments.is_empty()) { 4 } else { 3 };
-        Rect::new(l.x, l.y + l.h + 3, l.w, lines * 17 + 6 + i32::from(lines == 4) * 4)
+        let bar = if self.pictures_offered() { PICTURES_H } else { 0 };
+        Rect::new(l.x, l.y + l.h + 3, l.w, lines * 17 + 6 + i32::from(lines == 4) * 4 + bar)
     }
 
     /// The field with the message text, or the one being written.
@@ -1064,6 +1118,12 @@ impl App {
 
     fn text_scroll(&mut self) -> ScrollBar {
         let r = self.text_rect();
+        if self.html_shown() {
+            let (total, page) = self.fit_page();
+            let pos = self.web.as_ref().map_or(0, |w| w.scroll);
+            let rect = Rect::new(r.x + r.w - 2 - BAR, r.y + 2, BAR, r.h - 4);
+            return ScrollBar { rect, vertical: true, total, page, pos };
+        }
         let page = self.text_visible() as i32;
         let width = self.text_inner().w;
         let rect = Rect::new(r.x + r.w - 2 - BAR, r.y + 2, BAR, r.h - 4);
@@ -1142,6 +1202,115 @@ impl App {
         Some(Rect::new((self.canvas.w - w) / 2, ((self.canvas.h - h) / 2).max(24), w, h))
     }
 
+    // ----- the HTML view -----
+
+    fn html_shown(&self) -> bool {
+        self.screen == Screen::Main && !self.plain && self.web.is_some() && self.letter.is_some() && self.page_fonts.is_some()
+    }
+
+    fn show_page(&mut self, web: Option<Web>) {
+        self.web = web;
+        self.hover = None;
+        // Pictures still on their way belong to the message that was open before.
+        self.batch = self.batch.wrapping_add(1);
+    }
+
+    /// Where the page is drawn inside [`Self::text_rect`].
+    fn page_view(&self) -> Rect {
+        let r = self.text_rect();
+        Rect::new(r.x + 2, r.y + 2, r.w - 4 - BAR, r.h - 4)
+    }
+
+    /// Lays the page out for the present width; returns its height and that of the view.
+    fn fit_page(&mut self) -> (i32, i32) {
+        let view = self.page_view();
+        let (Some(web), Some(fonts)) = (&mut self.web, &mut self.page_fonts) else { return (0, view.h) };
+        web.view.layout(fonts, view.w, 1.0);
+        let height = web.view.height();
+        web.scroll = web.scroll.clamp(0, (height - view.h).max(0));
+        (height.max(view.h), view.h)
+    }
+
+    fn scroll_text(&mut self, top: i32) {
+        if !self.html_shown() {
+            self.editor().top = top.max(0) as usize;
+            return;
+        }
+        let (height, page) = self.fit_page();
+        if let Some(web) = &mut self.web {
+            web.scroll = top.clamp(0, (height - page).max(0));
+        }
+        self.hover = None;
+        self.dirty = true;
+    }
+
+    fn pictures_offered(&self) -> bool {
+        self.html_shown() && self.web.as_ref().is_some_and(|w| !w.remote.is_empty())
+    }
+
+    fn pictures_button(&self) -> Rect {
+        let h = self.header_rect();
+        Rect::new(h.x + h.w - 134, h.y + h.h - PICTURES_H, 128, 20)
+    }
+
+    fn load_pictures(&mut self) {
+        let Some(web) = &mut self.web else { return };
+        let list = std::mem::take(&mut web.remote);
+        if let Ok(wake) = self.pictures.1.try_clone() {
+            worker::pictures(self.batch, list, self.pictures.0.clone(), wake);
+        }
+    }
+
+    fn picture(&mut self, batch: u32, index: usize, data: Option<Vec<u8>>) {
+        if batch != self.batch {
+            return;
+        }
+        if let (Some(web), Some(data)) = (&mut self.web, data) {
+            if web.view.set_image(index, &data).is_ok() {
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn link_under(&mut self, x: i32, y: i32) -> Option<String> {
+        let view = self.page_view();
+        if !self.html_shown() || !view.contains(x, y) || self.modal.is_some() {
+            return None;
+        }
+        self.fit_page();
+        let web = self.web.as_ref()?;
+        web.view.link_at(x - view.x, y - view.y + web.scroll).map(str::to_string)
+    }
+
+    /// A link of the message was clicked.
+    fn follow(&mut self, address: &str) {
+        if let Some(name) = address.strip_prefix("about:blank#") {
+            if let Some(top) = self.web.as_ref().and_then(|w| w.view.anchor(name)) {
+                self.scroll_text(top);
+            }
+            return;
+        }
+        let lower = address.to_ascii_lowercase();
+        if lower.starts_with("mailto:") {
+            let (to, query) = address[7..].split_once('?').unwrap_or((&address[7..], ""));
+            let to = mail::clean(&web::unescape(to));
+            let subject = query.split('&').find_map(|p| p.strip_prefix("subject=")).map(web::unescape);
+            self.start_compose(C::New);
+            if let Some(c) = &mut self.compose {
+                set_field(&mut c.fields[0], to);
+                set_field(&mut c.fields[3], mail::clean(&subject.unwrap_or_default()));
+                c.before = c.fingerprint();
+            }
+        } else if lower.starts_with("https://") || lower.starts_with("http://") {
+            // The words of a link can say one thing and lead to another: show where it goes.
+            let question = tr("Buka tautan ini di peramban?", "Open this link in the browser?");
+            let text = format!("{question}\n\n{}", broken(address));
+            self.modal = Some(Modal::Message(Box::new(MessageBox::confirm(TITLE, &text)), Then::Browse(address.to_string())));
+        } else {
+            self.note = tr("Jenis tautan ini tidak didukung.", "This kind of link is not supported.").to_string();
+        }
+    }
+
     // ----- input -----
 
     fn press(&mut self, x: i32, y: i32, shift: bool) {
@@ -1204,8 +1373,9 @@ impl App {
             if part == Part::Thumb {
                 self.drag = Drag::Text(text.grab(x, y));
             } else {
-                let top = text.stepped(part, 1) as usize;
-                self.editor().top = top;
+                let step = if self.html_shown() { PAGE_STEP } else { 1 };
+                let top = text.stepped(part, step);
+                self.scroll_text(top);
             }
             return true;
         }
@@ -1244,6 +1414,14 @@ impl App {
         }
         if let Some(i) = self.attachment_rects().iter().position(|a| a.0.contains(x, y)) {
             return self.save_attachment(i);
+        }
+        if self.html_shown() {
+            if self.pictures_offered() && self.pictures_button().contains(x, y) {
+                self.load_pictures();
+            } else if let Some(address) = self.link_under(x, y) {
+                self.follow(&address);
+            }
+            return;
         }
         if self.text_rect().contains(x, y) && self.letter.is_some() {
             let r = self.text_inner();
@@ -1300,14 +1478,19 @@ impl App {
             self.dirty = true;
         }
         if !held {
+            let link = self.link_under(x, y);
+            if link != self.hover {
+                self.hover = link;
+                self.dirty = true;
+            }
             return;
         }
         match self.drag {
             Drag::None => return,
             Drag::List(grab) => self.list_top = self.list_scroll().dragged(x, y, grab) as usize,
             Drag::Text(grab) => {
-                let top = self.text_scroll().dragged(x, y, grab) as usize;
-                self.editor().top = top;
+                let top = self.text_scroll().dragged(x, y, grab);
+                self.scroll_text(top);
             }
             Drag::Select => {
                 let r = self.text_inner();
@@ -1389,6 +1572,9 @@ impl App {
             self.folder_top = step(self.folder_top, self.folders.len().saturating_sub(visible));
         } else if self.screen == Screen::Main && self.list_rect().contains(x, y) {
             self.list_top = step(self.list_top, self.rows.len().saturating_sub(self.list_visible()));
+        } else if self.text_rect().contains(x, y) && self.html_shown() {
+            let top = self.web.as_ref().map_or(0, |w| w.scroll);
+            self.scroll_text(if down { top + PAGE_STEP } else { top - PAGE_STEP });
         } else if self.text_rect().contains(x, y) {
             let visible = self.text_visible();
             self.editor().wheel(down, visible);
@@ -1427,6 +1613,8 @@ impl App {
                 0x6c | 0x4c => Some(C::Forward),
                 0x73 | 0x53 => Some(C::SaveAttachment),
                 0x75 | 0x55 if self.screen == Screen::Main => Some(C::Unread),
+                0x74 | 0x54 if self.screen == Screen::Main => Some(C::Plain),
+                0x67 | 0x47 if self.screen == Screen::Main => Some(C::Pictures),
                 0xff0d | 0xff8d => Some(C::Send),
                 _ => None,
             };
@@ -1476,6 +1664,13 @@ impl App {
             (0xff57, _) => self.select(last, false),
             (0xff55, s) if self.letter.is_none() => self.select(s.map_or(0, |i| i.saturating_sub(page)), false),
             (0xff56, s) if self.letter.is_none() => self.select(s.map_or(0, |i| (i + page).min(last)), false),
+            (0x20 | 0xff55 | 0xff56, _) if self.html_shown() => {
+                let (_, page) = self.fit_page();
+                let up = symbol == 0xff55 || (symbol == 0x20 && shift);
+                let top = self.web.as_ref().map_or(0, |w| w.scroll);
+                self.scroll_text(top + if up { 16 - page } else { page - 16 });
+            }
+            _ if self.html_shown() => {}
             _ if self.letter.is_some() => {
                 let visible = self.text_visible();
                 self.body.key(&mut self.f, symbol, ctrl, shift, visible);
@@ -1531,7 +1726,10 @@ impl App {
             Screen::Main if self.connected => format!("{} / {} {}", self.rows.len(), self.total, tr("pesan", "messages")),
             _ => String::new(),
         };
-        (left, right)
+        match &self.hover {
+            Some(address) if self.screen == Screen::Main => (mail::clean(address), right),
+            _ => (left, right),
+        }
     }
 
     fn draw(&mut self) {
@@ -1689,6 +1887,15 @@ impl App {
                 }
             }
         }
+        if self.pictures_offered() {
+            let b = self.pictures_button();
+            self.label(h.x + 6, b.y + 3, tr("Gambar dari internet tidak dimuat.", "Pictures from the internet are not loaded."), SHADOW);
+            let text = tr("Tampilkan gambar", "Show pictures");
+            button(&mut self.canvas, &mut self.f, b, text, false);
+        }
+        if self.html_shown() {
+            return self.draw_page();
+        }
         let empty = match (&self.letter, self.selected) {
             (Some((_, l)), _) if l.text.is_empty() => tr("(Pesan ini tidak berisi teks.)", "(This message has no text.)"),
             (Some(_), _) => "",
@@ -1698,6 +1905,19 @@ impl App {
         self.draw_text(false);
         let r = self.text_inner();
         self.label(r.x, r.y, empty, SHADOW);
+    }
+
+    fn draw_page(&mut self) {
+        let r = self.text_rect();
+        self.canvas.field(r, LIGHT);
+        let scroll = self.text_scroll();
+        let view = self.page_view();
+        let (Some(web), Some(fonts)) = (&self.web, &mut self.page_fonts) else { return };
+        let (w, h) = (self.canvas.w, self.canvas.h);
+        let mut fb = Fb::from_px(w, h, std::mem::take(&mut self.canvas.px));
+        web.view.draw(&mut fb, fonts, view.x, view.y, view.w, view.h, web.scroll);
+        self.canvas.px = fb.into_px();
+        scroll.draw(&mut self.canvas, None);
     }
 
     fn draw_text(&mut self, caret: bool) {
@@ -1770,15 +1990,15 @@ impl App {
 }
 
 /// Which commands are enabled now, taken so that the menus can be asked while drawing.
-struct Enabled(u32);
+struct Enabled(u32, bool);
 
 impl State<C> for Enabled {
     fn enabled(&self, command: C) -> bool {
         self.0 & 1 << command as u32 != 0
     }
 
-    fn checked(&self, _: C) -> bool {
-        false
+    fn checked(&self, command: C) -> bool {
+        command == C::Plain && self.1
     }
 
     fn toolbar(&self) -> bool {
@@ -1790,10 +2010,25 @@ impl State<C> for Enabled {
     }
 }
 
-const ALL: [C; 15] = [
+const ALL: [C; 17] = [
     C::Account, C::SaveAttachment, C::Quit, C::Get, C::New, C::Reply, C::ReplyAll, C::Forward,
-    C::Delete, C::Unread, C::Older, C::Send, C::Attach, C::Discard, C::About,
+    C::Delete, C::Unread, C::Older, C::Send, C::Attach, C::Discard, C::About, C::Plain, C::Pictures,
 ];
+
+fn set_field(field: &mut TextField, text: String) {
+    field.set(text);
+    field.move_to(field.text().len(), false);
+}
+
+/// A long address cut into lines that fit a message box, without its end if it is very long.
+fn broken(address: &str) -> String {
+    let chars: Vec<char> = mail::clean(address).chars().collect();
+    let mut lines: Vec<String> = chars.chunks(36).take(5).map(|c| c.iter().collect()).collect();
+    if chars.len() > 36 * 5 {
+        lines.push("...".into());
+    }
+    lines.join("\n")
+}
 
 fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from)
