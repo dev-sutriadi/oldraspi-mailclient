@@ -847,7 +847,7 @@ dependencies = [
 [[package]]
 name = "ruztpi-html"
 version = "0.1.0"
-source = "git+https://github.com/dev-sutriadi/oldraspi-browser-mini?rev=91d88d0b4c14f58eb551be418253355f350fed2e#91d88d0b4c14f58eb551be418253355f350fed2e"
+source = "git+https://github.com/dev-sutriadi/oldraspi-browser-mini?tag=v0.5.1#f950fd9ca8e301e311c4f067e179f984690bae30"
 dependencies = [
  "ab_glyph",
  "gif",
