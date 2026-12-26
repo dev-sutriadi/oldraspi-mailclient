@@ -2,7 +2,7 @@
 
 use mail_builder::headers::address::Address as To;
 use mail_builder::MessageBuilder;
-use mail_parser::{DateTime, MessageParser};
+use mail_parser::{DateTime, Message, MessageParser, PartKind};
 
 /// Seconds east of Greenwich of the local time zone now.
 fn zone() -> i64 {
@@ -90,6 +90,9 @@ pub struct Attachment {
 }
 
 /// A message opened for reading.
+/// Largest HTML body that is laid out; a longer message is read as plain text.
+pub const MAX_HTML: usize = 512 * 1024;
+
 #[derive(Default)]
 pub struct Letter {
     pub from: Vec<(String, String)>,
@@ -99,6 +102,10 @@ pub struct Letter {
     pub subject: String,
     pub date: String,
     pub text: String,
+    /// The HTML body, if the message has one that is not too long.
+    pub html: Option<String>,
+    /// Pictures carried inside the message, by the name the HTML uses for them (`cid:`).
+    pub inline: Vec<(String, Vec<u8>)>,
     pub id: String,
     pub references: Vec<String>,
     pub attachments: Vec<Attachment>,
@@ -109,6 +116,25 @@ fn file_name(name: &str) -> String {
     let name = clean(name.rsplit(['/', '\\']).next().unwrap_or(""));
     let name = name.trim().trim_start_matches('.');
     if name.is_empty() { "lampiran".into() } else { name.to_string() }
+}
+
+fn html_of(message: &Message) -> Option<String> {
+    let mut html = String::new();
+    for part in message.parts().filter(|p| p.in_html_body() && matches!(p.kind(), PartKind::Html)) {
+        html.push_str(&part.text().unwrap_or_default());
+        if html.len() > MAX_HTML {
+            return None;
+        }
+    }
+    (!html.trim().is_empty()).then_some(html)
+}
+
+fn inline_of(message: &Message) -> Vec<(String, Vec<u8>)> {
+    message
+        .parts()
+        .filter(|p| p.content_type().is_some_and(|c| c.ctype().eq_ignore_ascii_case("image")))
+        .filter_map(|p| Some((p.content_id()?.trim_matches(['<', '>']).to_string(), p.decoded().into_owned())))
+        .collect()
 }
 
 pub fn read(raw: &[u8]) -> Letter {
@@ -136,6 +162,8 @@ pub fn read(raw: &[u8]) -> Letter {
         subject: clean(message.subject().unwrap_or_default()),
         date: local_date(message.date()),
         text: text.replace('\r', "").replace('\t', "    "),
+        html: html_of(&message),
+        inline: inline_of(&message),
         id: message.message_id().unwrap_or_default().to_string(),
         references: message.references().map(|r| r.iter().map(str::to_string).collect()).unwrap_or_default(),
         attachments,
@@ -250,5 +278,17 @@ mod tests {
         assert_eq!(l.attachments[0].name, "cobá.bin");
         assert_eq!(l.attachments[0].data, [0, 255, 7]);
         assert_eq!(file_name("../../.bashrc"), "bashrc");
+    }
+
+    #[test]
+    fn html_and_its_pictures() {
+        let raw = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
+--b\r\nContent-Type: text/html\r\n\r\n<p>Halo <img src=\"cid:logo@x\"></p>\r\n\
+--b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n--b--\r\n";
+        let l = read(raw);
+        assert!(l.html.unwrap().contains("cid:logo@x"));
+        assert_eq!(l.inline, [("logo@x".to_string(), vec![0x89, b'P', b'N', b'G'])]);
+        assert_eq!(l.text.trim(), "Halo");
+        assert_eq!(read(b"Subject: a\r\n\r\nteks <b>biasa</b>").html, None);
     }
 }
