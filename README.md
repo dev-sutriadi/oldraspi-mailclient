@@ -5,8 +5,9 @@ bergaya klasik, berbahasa Indonesia atau Inggris mengikuti `LANG`.
 
 ![Tampilan](docs/tampilan.png)
 
-## Yang bisa dilakukan (0.2.0)
+## Yang bisa dilakukan (0.3.0)
 
+- Beberapa akun sekaligus: **Berkas > Tambah akun**, lalu klik nama akun di panel kiri untuk berpindah.
 - Akun IMAP dan SMTP dengan TLS: port 993 dan 465 langsung terenkripsi, port lain memakai STARTTLS.
 - Daftar folder dan pesan, lampiran bisa disimpan.
 - Email HTML tampil dengan gaya yang tertanam di dalamnya (mesin `ruztpi-html` dari Ruztpi Browser): warna,
@@ -16,11 +17,11 @@ bergaya klasik, berbahasa Indonesia atau Inggris mengikuti `LANG`.
 - Tulis, balas, balas semua, teruskan, lampirkan berkas (batas 15 MB).
 - Hapus ke folder Sampah, tandai belum dibaca, ambil surat otomatis tiap 5 menit.
 
-Belum ada: beberapa akun sekaligus, login OAuth (Outlook/Hotmail), pencarian, menyimpan konsep, baca tanpa jaringan.
+Belum ada: kotak masuk gabungan, pemberitahuan surat baru dari akun yang tidak sedang dibuka, login OAuth (Outlook/Hotmail), pencarian, menyimpan konsep, baca tanpa jaringan.
 
 ## Akun
 
-Isi saat pertama dibuka. Pengaturannya disimpan di `~/.config/rmail/account` dengan izin hanya untuk pemiliknya.
+Isi saat pertama dibuka. Surat baru, balasan, dan terusan dikirim dari akun yang sedang dibuka. Pengaturannya disimpan di `~/.config/rmail/account` dengan izin hanya untuk pemiliknya.
 Bila "Ingat kata sandi" dicentang, **kata sandi tersimpan apa adanya** di berkas itu.
 
 Untuk Gmail, pakai `imap.gmail.com` / `smtp.gmail.com` dan "kata sandi aplikasi" (perlu verifikasi 2 langkah).

@@ -1,7 +1,7 @@
 //! The window: the list of folders and messages, the message that is open, the form for a new
 //! message and the account settings.
 
-use crate::account::{self, Account};
+use crate::account::{self, Account, Accounts};
 use crate::editor::{Editor, ROW as TEXT_ROW};
 use crate::icons;
 use crate::imap::{Folder, Role};
@@ -40,6 +40,8 @@ const MAX_ATTACHED: usize = 15 << 20;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Command {
     Account,
+    AddAccount,
+    RemoveAccount,
     SaveAttachment,
     Quit,
     Get,
@@ -61,7 +63,10 @@ pub enum Command {
 use Command as C;
 
 const FILE: &[Item<C>] = &[
-    Some((C::Account, "&Akun...", "&Account...", "")),
+    Some((C::AddAccount, "&Tambah akun...", "&Add account...", "")),
+    Some((C::Account, "&Ubah akun...", "Ac&count settings...", "")),
+    Some((C::RemoveAccount, "&Hapus akun...", "&Remove account...", "")),
+    None,
     Some((C::SaveAttachment, "&Simpan lampiran...", "&Save attachment...", "Ctrl+S")),
     None,
     Some((C::Quit, "&Keluar", "E&xit", "Ctrl+Q")),
@@ -122,7 +127,9 @@ fn icon(c: C) -> &'static [&'static str] {
 
 fn hint(c: C) -> &'static str {
     match c {
-        C::Account => tr("Ubah akun email", "Change the mail account"),
+        C::Account => tr("Ubah akun email ini", "Change this mail account"),
+        C::AddAccount => tr("Tambah akun email", "Add a mail account"),
+        C::RemoveAccount => tr("Hapus akun ini dari Ruztpi Mail", "Remove this account from Ruztpi Mail"),
         C::SaveAttachment => tr("Simpan lampiran pesan ini", "Save an attachment of this message"),
         C::Quit => tr("Tutup aplikasi", "Close the program"),
         C::Get => tr("Ambil surat baru", "Get new mail"),
@@ -151,6 +158,12 @@ enum Screen {
     Compose,
 }
 
+#[derive(Clone, Copy)]
+enum Side {
+    Account(usize),
+    Folder(usize),
+}
+
 /// What a message box was asked for.
 enum Then {
     Nothing,
@@ -158,6 +171,7 @@ enum Then {
     Discard,
     Quit,
     Browse(String),
+    RemoveAccount,
 }
 
 enum Purpose {
@@ -183,6 +197,8 @@ const LABELS: [(&str, &str); 8] = [
 const PASSWORD: usize = 2;
 
 struct Setup {
+    /// A further account is being entered, not the current one changed.
+    adding: bool,
     fields: [TextField; 8],
     focus: usize,
     remember: bool,
@@ -208,7 +224,7 @@ impl Setup {
             f
         });
         let focus = if a.email.is_empty() { 0 } else { PASSWORD };
-        Setup { fields, focus, remember }
+        Setup { adding: false, fields, focus, remember }
     }
 
     fn account(&self) -> Account {
@@ -222,6 +238,7 @@ impl Setup {
             smtp_host: get(5),
             smtp_port: get(6).parse().unwrap_or(0),
             user: get(7),
+            forget: !self.remember,
         }
     }
 
@@ -285,7 +302,11 @@ pub struct App {
     dirty: bool,
 
     screen: Screen,
+    /// The account in use, one of `accounts`.
     account: Account,
+    accounts: Accounts,
+    /// Connections that were asked for and have not answered yet.
+    connecting: u32,
     connected: bool,
     setup: Setup,
     compose: Option<Compose>,
@@ -336,8 +357,9 @@ impl App {
         wake.set_nonblocking(true)?;
         let pictures = (reply_tx.clone(), wake_tx.try_clone()?);
         std::thread::spawn(move || worker::run(job_rx, reply_tx, wake_tx));
-        let account = Account::load();
-        let remember = account.email.is_empty() || !account.password.is_empty();
+        let accounts = Accounts::load();
+        let account = accounts.now();
+        let remember = account.email.is_empty() || !account.forget;
         let mut app = App {
             x,
             win,
@@ -355,6 +377,8 @@ impl App {
             screen: Screen::Setup,
             setup: Setup::new(&account, remember),
             account,
+            accounts,
+            connecting: 0,
             connected: false,
             compose: None,
             modal: None,
@@ -384,7 +408,7 @@ impl App {
         app.load_keys()?;
         if app.account.complete() {
             app.screen = Screen::Main;
-            app.send(Job::Connect(app.account.clone()));
+            app.connect();
         }
         Ok(app)
     }
@@ -577,6 +601,11 @@ impl App {
         self.dirty = true;
         match reply {
             Reply::Connected(folders) => {
+                self.connecting = self.connecting.saturating_sub(1);
+                // The answer for an account that has been left again.
+                if self.connecting > 0 {
+                    return;
+                }
                 self.connected = true;
                 self.folders = folders;
                 self.folder = 0;
@@ -662,13 +691,19 @@ impl App {
                 }
             }
             Reply::Failed { connecting, sending, error } => {
+                if connecting {
+                    self.connecting = self.connecting.saturating_sub(1);
+                    if self.connecting > 0 {
+                        return;
+                    }
+                }
                 if let Some(c) = &mut self.compose {
                     c.sending = c.sending && !sending;
                 }
                 if connecting {
                     self.connected = false;
                     self.screen = Screen::Setup;
-                    self.setup = Setup::new(&self.account, self.setup.remember);
+                    self.setup = Setup::new(&self.account, !self.account.forget);
                 }
                 self.note = error.clone();
                 if !std::mem::take(&mut self.quiet) {
@@ -883,8 +918,18 @@ impl App {
         }
         match cmd {
             C::Account => {
-                self.setup = Setup::new(&self.account, self.setup.remember);
+                self.setup = Setup::new(&self.account, !self.account.forget);
                 self.screen = Screen::Setup;
+            }
+            C::AddAccount => {
+                self.setup = Setup::new(&Account::default(), true);
+                self.setup.adding = true;
+                self.screen = Screen::Setup;
+            }
+            C::RemoveAccount => {
+                let question = tr("Hapus akun ini dari Ruztpi Mail? Surat di server tidak terhapus.", "Remove this account from Ruztpi Mail? The mail stays on the server.");
+                let text = format!("{}\n\n{question}", self.account.email);
+                self.modal = Some(Modal::Message(Box::new(MessageBox::confirm(TITLE, &text)), Then::RemoveAccount));
             }
             C::SaveAttachment => self.save_attachment(0),
             C::Quit => {
@@ -956,6 +1001,14 @@ impl App {
         }
         match then {
             Then::Delete => self.delete(),
+            Then::RemoveAccount => {
+                self.accounts.remove_current();
+                if let Err(e) = self.accounts.save() {
+                    self.error(&format!("{}: {e}", account::path().display()));
+                }
+                self.account = self.accounts.now();
+                self.connect();
+            }
             Then::Discard => self.discard(),
             Then::Quit => self.quit = true,
             Then::Browse(address) => {
@@ -1016,16 +1069,62 @@ impl App {
         if !a.complete() || a.imap_port == 0 || a.smtp_port == 0 {
             return self.error(tr("Kata sandi, server, dan port harus diisi.", "Password, servers and ports are needed."));
         }
-        if let Err(e) = a.save(self.setup.remember) {
+        let at = (!self.setup.adding && !self.accounts.list.is_empty()).then_some(self.accounts.current);
+        self.accounts.put(at, a.clone());
+        // Its place in the list from now on, should the sign-in fail and be tried again.
+        self.setup.adding = false;
+        if let Err(e) = self.accounts.save() {
             return self.error(&format!("{}: {e}", account::path().display()));
         }
         self.account = a;
+        self.connect();
+    }
+
+    /// Forgets what is shown and signs in to the current account.
+    fn connect(&mut self) {
         self.connected = false;
         self.folders.clear();
+        self.folder = 0;
+        self.folder_top = 0;
         self.clear_list();
         self.screen = Screen::Main;
         self.note.clear();
+        self.connecting += 1;
         self.send(Job::Connect(self.account.clone()));
+    }
+
+    /// Another account was clicked in the folder pane.
+    fn switch_account(&mut self, i: usize) {
+        if i >= self.accounts.list.len() || (i == self.accounts.current && (self.connected || self.connecting > 0)) {
+            return;
+        }
+        self.accounts.current = i;
+        // Only remembers which one to open next time: no reason to stop if it fails.
+        let _ = self.accounts.save();
+        self.account = self.accounts.now();
+        if self.account.complete() {
+            self.connect();
+        } else {
+            // The password is not kept: ask for it.
+            self.connected = false;
+            self.folders.clear();
+            self.clear_list();
+            self.note.clear();
+            self.setup = Setup::new(&self.account, false);
+            self.screen = Screen::Setup;
+        }
+    }
+
+    /// The lines of the folder pane: with several accounts, each of them, and the folders under
+    /// the one in use.
+    fn side(&self) -> Vec<Side> {
+        let folders = (0..self.folders.len()).map(Side::Folder);
+        if self.accounts.list.len() < 2 {
+            return folders.collect();
+        }
+        let now = self.accounts.current;
+        let accounts = |r: std::ops::Range<usize>| r.map(Side::Account);
+        accounts(0..now + 1).chain(folders).chain(accounts(now + 1..self.accounts.list.len())).collect()
     }
 
     fn enabled(&self, command: C) -> bool {
@@ -1035,6 +1134,8 @@ impl App {
         let open = main && self.letter.is_some();
         match command {
             C::Account => self.screen == Screen::Main && self.pending == 0,
+            C::AddAccount => self.screen == Screen::Main && !self.accounts.list.is_empty(),
+            C::RemoveAccount => self.screen == Screen::Main && self.pending == 0 && self.accounts.list.len() > 1,
             C::SaveAttachment => main && self.letter.as_ref().is_some_and(|l| !l.1.attachments.is_empty()),
             C::Quit | C::About => true,
             C::Get => main,
@@ -1339,6 +1440,11 @@ impl App {
         }
     }
 
+    /// There is mail or a list of accounts to go back to.
+    fn can_leave_setup(&self) -> bool {
+        self.connected || self.accounts.list.len() > 1
+    }
+
     fn press_setup(&mut self, x: i32, y: i32, shift: bool) {
         for i in 0..8 {
             let r = self.setup_field(i);
@@ -1359,7 +1465,7 @@ impl App {
         } else if ok.contains(x, y) {
             self.sign_in();
         } else if cancel.contains(x, y) {
-            if self.connected {
+            if self.can_leave_setup() {
                 self.screen = Screen::Main;
             } else {
                 self.quit = true;
@@ -1399,8 +1505,10 @@ impl App {
         let folders = self.folders_rect();
         if folders.contains(x, y) {
             let i = self.folder_top + ((y - folders.y - 2).max(0) / ROW) as usize;
-            if i < self.folders.len() {
-                self.open_folder(i);
+            match self.side().get(i) {
+                Some(&Side::Folder(n)) => self.open_folder(n),
+                Some(&Side::Account(n)) => self.switch_account(n),
+                None => {}
             }
             return;
         }
@@ -1569,7 +1677,7 @@ impl App {
         let step = |top: usize, max: usize| if down { (top + 3).min(max) } else { top.saturating_sub(3) };
         if self.screen == Screen::Main && self.folders_rect().contains(x, y) {
             let visible = ((self.folders_rect().h - 4) / ROW).max(1) as usize;
-            self.folder_top = step(self.folder_top, self.folders.len().saturating_sub(visible));
+            self.folder_top = step(self.folder_top, self.side().len().saturating_sub(visible));
         } else if self.screen == Screen::Main && self.list_rect().contains(x, y) {
             self.list_top = step(self.list_top, self.rows.len().saturating_sub(self.list_visible()));
         } else if self.text_rect().contains(x, y) && self.html_shown() {
@@ -1630,6 +1738,7 @@ impl App {
     }
 
     fn key_setup(&mut self, symbol: u32, ctrl: bool, shift: bool) {
+        let leave = self.can_leave_setup();
         let s = &mut self.setup;
         match symbol {
             0xff09 | 0xfe20 | 0xff54 | 0xff52 => {
@@ -1641,7 +1750,7 @@ impl App {
                 s.fields[s.focus].select_all();
             }
             0xff0d | 0xff8d => self.sign_in(),
-            0xff1b if self.connected => self.screen = Screen::Main,
+            0xff1b if leave => self.screen = Screen::Main,
             // A password must not end up on the clipboard.
             0x63 | 0x43 | 0x78 | 0x58 | 0xff63 if ctrl && s.focus == PASSWORD => {}
             _ => {
@@ -1718,7 +1827,7 @@ impl App {
         } else if !self.note.is_empty() {
             self.note.clone()
         } else if self.screen == Screen::Compose {
-            tr("Ctrl+Enter mengirim.", "Ctrl+Enter sends.").to_string()
+            format!("{} {}. {}", tr("Dari:", "From:"), self.account.email, tr("Ctrl+Enter mengirim.", "Ctrl+Enter sends."))
         } else {
             self.account.email.clone()
         };
@@ -1778,7 +1887,7 @@ impl App {
         let note = self.f.fit(note, p.w - 156);
         self.label(p.x + 140, remember.y + 22, &note, SHADOW);
         button(&mut self.canvas, &mut self.f, ok, tr("Masuk", "Sign in"), false);
-        let other = if self.connected { tr("Batal", "Cancel") } else { tr("Keluar", "Exit") };
+        let other = if self.can_leave_setup() { tr("Batal", "Cancel") } else { tr("Keluar", "Exit") };
         button(&mut self.canvas, &mut self.f, cancel, other, false);
     }
 
@@ -1786,23 +1895,42 @@ impl App {
         let r = self.folders_rect();
         self.canvas.field(r, LIGHT);
         let visible = ((r.h - 4) / ROW).max(0) as usize;
-        for (n, folder) in self.folders.iter().enumerate().skip(self.folder_top).take(visible) {
+        let several = self.accounts.list.len() > 1;
+        for (n, line) in self.side().into_iter().enumerate().skip(self.folder_top).take(visible) {
             let y = r.y + 2 + (n - self.folder_top) as i32 * ROW;
-            let on = n == self.folder;
-            if on {
-                self.canvas.fill(Rect::new(r.x + 2, y, r.w - 4, ROW), HILITE);
+            match line {
+                Side::Account(i) => {
+                    let bar = Rect::new(r.x + 2, y, r.w - 4, ROW);
+                    self.canvas.fill(bar, FACE);
+                    self.canvas.raised(bar);
+                    let now = i == self.accounts.current;
+                    let name = self.f.fit(&mail::clean(&self.accounts.list[i].email), r.w - 14);
+                    self.f.text(&mut self.canvas, r.x + 7, y + 1, &name, DARK);
+                    if now {
+                        // Drawn twice, one pixel apart: bold.
+                        self.f.text(&mut self.canvas, r.x + 8, y + 1, &name, DARK);
+                    }
+                }
+                Side::Folder(i) => {
+                    let folder = &self.folders[i];
+                    let on = i == self.folder;
+                    if on {
+                        self.canvas.fill(Rect::new(r.x + 2, y, r.w - 4, ROW), HILITE);
+                    }
+                    let name = match folder.role {
+                        Role::Inbox => tr("Kotak Masuk", "Inbox"),
+                        Role::Drafts => tr("Konsep", "Drafts"),
+                        Role::Sent => tr("Terkirim", "Sent"),
+                        Role::Junk => "Spam",
+                        Role::Trash => tr("Sampah", "Trash"),
+                        Role::Other => &folder.name,
+                    };
+                    let indent = if several { 8 } else { 0 };
+                    self.canvas.art(r.x + 6 + indent, y + 3, &ruztpi_icons::FOLDER, ruztpi_icons::color);
+                    let name = self.f.fit(name, r.w - 32 - indent);
+                    self.f.text(&mut self.canvas, r.x + 26 + indent, y + 1, &name, if on { LIGHT } else { DARK });
+                }
             }
-            let name = match folder.role {
-                Role::Inbox => tr("Kotak Masuk", "Inbox"),
-                Role::Drafts => tr("Konsep", "Drafts"),
-                Role::Sent => tr("Terkirim", "Sent"),
-                Role::Junk => "Spam",
-                Role::Trash => tr("Sampah", "Trash"),
-                Role::Other => &folder.name,
-            };
-            self.canvas.art(r.x + 6, y + 3, &ruztpi_icons::FOLDER, ruztpi_icons::color);
-            let name = self.f.fit(name, r.w - 32);
-            self.f.text(&mut self.canvas, r.x + 26, y + 1, &name, if on { LIGHT } else { DARK });
         }
         self.draw_list();
         self.draw_letter();
@@ -2010,9 +2138,9 @@ impl State<C> for Enabled {
     }
 }
 
-const ALL: [C; 17] = [
+const ALL: [C; 19] = [
     C::Account, C::SaveAttachment, C::Quit, C::Get, C::New, C::Reply, C::ReplyAll, C::Forward,
-    C::Delete, C::Unread, C::Older, C::Send, C::Attach, C::Discard, C::About, C::Plain, C::Pictures,
+    C::Delete, C::Unread, C::Older, C::Send, C::Attach, C::Discard, C::About, C::Plain, C::Pictures, C::AddAccount, C::RemoveAccount,
 ];
 
 fn set_field(field: &mut TextField, text: String) {

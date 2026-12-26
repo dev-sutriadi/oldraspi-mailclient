@@ -1,4 +1,5 @@
-//! The one mail account, in ~/.config/rmail/account (readable by its owner only).
+//! The mail accounts, in ~/.config/rmail/account (readable by its owner only). With one account
+//! the file is what rmail 0.2 wrote; each further one follows a line `[account]`.
 
 use crate::net::Security;
 use std::io::Write;
@@ -17,6 +18,94 @@ pub struct Account {
     pub imap_port: u16,
     pub smtp_host: String,
     pub smtp_port: u16,
+    /// Do not write the password to the file.
+    pub forget: bool,
+}
+
+const NEXT: &str = "[account]";
+
+/// All accounts and the one that was used last.
+#[derive(Default, Debug)]
+pub struct Accounts {
+    pub list: Vec<Account>,
+    pub current: usize,
+}
+
+impl Accounts {
+    pub fn parse(text: &str) -> Self {
+        let mut all = Accounts::default();
+        let mut block = String::new();
+        for line in text.lines().chain([NEXT]) {
+            if line == NEXT {
+                let a = Account::parse(&block);
+                if !a.email.is_empty() {
+                    all.list.push(a);
+                }
+                block.clear();
+            } else if let Some(n) = line.strip_prefix("current=") {
+                all.current = n.parse().unwrap_or(0);
+            } else {
+                block.push_str(line);
+                block.push('\n');
+            }
+        }
+        if all.current >= all.list.len() {
+            all.current = 0;
+        }
+        all
+    }
+
+    pub fn text(&self) -> String {
+        let blocks: Vec<String> = self.list.iter().map(Account::text).collect();
+        let current = if self.current > 0 { format!("current={}\n", self.current) } else { String::new() };
+        current + &blocks.join(&format!("{NEXT}\n"))
+    }
+
+    /// The account in use; an empty one when there is none yet.
+    pub fn now(&self) -> Account {
+        self.list.get(self.current).cloned().unwrap_or_default()
+    }
+
+    /// Stores `a` over account `at`, or as a new one, and makes it the current one. An account
+    /// that is already there with the same address and server is replaced, not doubled.
+    pub fn put(&mut self, at: Option<usize>, a: Account) {
+        let same = |b: &Account| b.email.eq_ignore_ascii_case(&a.email) && b.imap_host.eq_ignore_ascii_case(&a.imap_host);
+        match at.filter(|&i| i < self.list.len()).or_else(|| self.list.iter().position(same)) {
+            Some(i) => {
+                self.list[i] = a;
+                self.current = i;
+            }
+            None => {
+                self.list.push(a);
+                self.current = self.list.len() - 1;
+            }
+        }
+    }
+
+    pub fn remove_current(&mut self) {
+        if self.current < self.list.len() {
+            self.list.remove(self.current);
+        }
+        self.current = 0;
+    }
+
+    pub fn load() -> Self {
+        Self::parse(&std::fs::read_to_string(path()).unwrap_or_default())
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        // Written aside first, so that a full card does not lose the accounts.
+        let new = path.with_extension("new");
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(self.text().as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(new, path)
+    }
 }
 
 /// The usual ports say how a connection is encrypted.
@@ -77,35 +166,22 @@ impl Account {
                 _ => {}
             }
         }
+        a.forget = a.password.is_empty();
         a
     }
 
-    pub fn text(&self, remember: bool) -> String {
+    pub fn text(&self) -> String {
         format!(
             "name={}\nemail={}\nuser={}\npassword={}\nimap_host={}\nimap_port={}\nsmtp_host={}\nsmtp_port={}\n",
             self.name,
             self.email,
             self.user,
-            if remember { &self.password } else { "" },
+            if self.forget { "" } else { &self.password },
             self.imap_host,
             self.imap_port,
             self.smtp_host,
             self.smtp_port
         )
-    }
-
-    pub fn load() -> Self {
-        Self::parse(&std::fs::read_to_string(path()).unwrap_or_default())
-    }
-
-    pub fn save(&self, remember: bool) -> std::io::Result<()> {
-        let path = path();
-        if let Some(dir) = path.parent() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        }
-        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        file.write_all(self.text(remember).as_bytes())
     }
 }
 
@@ -124,9 +200,34 @@ mod tests {
             smtp_port: 587,
             ..Default::default()
         };
-        assert_eq!(Account::parse(&a.text(true)), a);
-        assert_eq!(Account::parse(&a.text(false)).password, "");
+        assert_eq!(Account::parse(&a.text()), a);
+        let forgotten = Account { forget: true, ..a.clone() };
+        assert_eq!(Account::parse(&forgotten.text()).password, "");
         assert_eq!(security(&a.smtp_host, 587), Security::StartTls);
         assert_eq!(security(&a.imap_host, 143), Security::StartTls);
+    }
+
+    #[test]
+    fn several_accounts() {
+        // A file written by rmail 0.2 is one account.
+        let old = "name=A\nemail=a@x.id\nuser=\npassword=[account]\nimap_host=mail.x.id\nimap_port=993\nsmtp_host=mail.x.id\nsmtp_port=465\n";
+        let mut all = Accounts::parse(old);
+        assert_eq!((all.list.len(), all.current, all.text().as_str()), (1, 0, old));
+        assert_eq!(all.list[0].password, "[account]");
+
+        let b = Account { email: "b@y.id".into(), imap_host: "imap.y.id".into(), password: "rahasia".into(), forget: true, ..all.now() };
+        all.put(None, b.clone());
+        let read = Accounts::parse(&all.text());
+        assert_eq!((read.list.len(), read.current), (2, 1));
+        assert_eq!(read.list[0], all.list[0]);
+        assert_eq!(read.now().password, "");
+        assert!(!all.text().contains("rahasia"));
+
+        // The same address and server again replaces, it does not double.
+        all.put(None, b);
+        assert_eq!(all.list.len(), 2);
+        all.remove_current();
+        assert_eq!((all.list.len(), all.now().email.as_str()), (1, "a@x.id"));
+        assert_eq!(Accounts::parse("").now(), Account::default());
     }
 }
