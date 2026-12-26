@@ -1,6 +1,6 @@
 [package]
 name = "rmail"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Klien email ringan untuk Raspberry Pi 1 (X11, render CPU): IMAP dan SMTP"
 license = "MIT"
